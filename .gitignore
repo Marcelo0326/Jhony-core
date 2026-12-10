@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+gravacao.wav
+resposta.mp3
+.env
+modelos/
+ca.pem
+
+password: HoW5hv6kdrFq5fWu
