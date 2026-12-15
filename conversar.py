@@ -6,6 +6,7 @@ import wave
 from pathlib import Path
 
 import edge_tts
+import numpy as np
 import sounddevice as sd
 import soundfile as sf
 from groq import Groq
@@ -21,13 +22,27 @@ from memoria import (
 PASTA = Path(__file__).resolve().parent
 
 DISPOSITIVO = "notebook"
-DURACAO = 8          # segundos de gravação
-TAXA = 16000         # 16 kHz, bom para reconhecimento de voz
+DURACAO = 15             # segundos de gravação
+TAXA = 16000            # 16 kHz, bom para reconhecimento de voz
+LIMIAR_SILENCIO = 300   # ajuste conforme o ruído do seu microfone (escala int16)
 ARQUIVO = str(PASTA / "gravacao.wav")
 ARQUIVO_RESPOSTA = str(PASTA / "resposta.mp3")
 MODELO_FALA = "whisper-large-v3-turbo"   # fala -> texto
 MODELO_CHAT = "openai/gpt-oss-120b"      # conversa (confira o nome atual na Groq)
 VOZ = "pt-BR-AntonioNeural"            # outra opção: pt-BR-FranciscaNeural
+
+ALUCINACOES_SILENCIO = {
+    "obrigado",
+    "obrigada",
+    "obrigado por assistir",
+    "obrigada por assistir",
+    "valeu",
+    "tchau",
+    "e aí"
+    "até a próxima",
+    "ate a proxima",
+    "legendado por",
+}
 
 # Define quem o robô é e como ele deve responder.
 PERSONALIDADE = (
@@ -62,11 +77,54 @@ PROMPT_FATOS = (
 )
 
 
+# TAXA e DURACAO já existem no seu código
+LIMIAR = 500            # RMS em escala int16 (0 a 32767); abaixo disso = silêncio
+SILENCIO_MAX = 2      # segundos de silêncio para parar
+ESPERA_INICIO = 5.0     # máximo de segundos esperando você começar a falar
+BLOCO_SEC = 0.1
+
 def gravar():
     print("Fale agora...")
-    audio = sd.rec(int(DURACAO * TAXA), samplerate=TAXA, channels=1, dtype="int16")
-    sd.wait()
-    return audio
+    tam_bloco = int(TAXA * BLOCO_SEC)
+    max_blocos = int(DURACAO / BLOCO_SEC)
+
+    blocos = []
+    falou = False
+    silencio = 0.0
+    espera = 0.0
+
+    with sd.InputStream(samplerate=TAXA, channels=1, dtype="int16") as stream:
+        for _ in range(max_blocos):
+            bloco, _ = stream.read(tam_bloco)
+            rms = np.sqrt(np.mean(bloco.astype(np.float32) ** 2))
+
+            if rms > LIMIAR:
+                falou = True
+                silencio = 0.0
+                blocos.append(bloco)
+            elif falou:
+                blocos.append(bloco)
+                silencio += BLOCO_SEC
+                if silencio >= SILENCIO_MAX:
+                    break
+            else:
+                espera += BLOCO_SEC
+                if espera >= ESPERA_INICIO:
+                    break
+
+    if not blocos:
+        return np.array([], dtype="int16")
+
+    return np.concatenate(blocos).reshape(-1)
+
+def nivel_rms(audio):
+    if audio.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(audio.astype(np.float64) ** 2)))
+
+
+def limpar_pontuacao(texto):
+    return texto.lower().strip(" .!?,;:\"'")
 
 
 def salvar_wav(audio, caminho):
@@ -112,8 +170,6 @@ def conversar(client, texto, historico, fatos):
 
 
 def extrair_fatos(client, texto, fatos_conhecidos):
-    # Pede para a IA separar o que vale guardar para sempre.
-    # Devolve uma lista de (sobre, fato), com sobre = "marcelo" ou "jhony".
     conhecidos = "\n".join(f"- {f}" for f in fatos_conhecidos) or "(nenhum)"
     pedido = f"Fatos já conhecidos:\n{conhecidos}\n\nFala do Marcelo:\n{texto}"
     try:
@@ -123,7 +179,7 @@ def extrair_fatos(client, texto, fatos_conhecidos):
                 {"role": "system", "content": PROMPT_FATOS},
                 {"role": "user", "content": pedido},
             ],
-            extra_body={"reasoning_effort": "low"},  # raciocina menos, gasta menos
+            extra_body={"reasoning_effort": "low"},
         )
         bruto = resposta.choices[0].message.content.strip()
         bruto = bruto.replace("```json", "").replace("```", "").strip()
@@ -145,52 +201,62 @@ def extrair_fatos(client, texto, fatos_conhecidos):
 
 
 async def _gerar_voz(texto, caminho):
-    # O edge-tts manda o texto para a Microsoft e salva o áudio em mp3.
     comunicacao = edge_tts.Communicate(texto, VOZ)
     await comunicacao.save(caminho)
 
 
 def falar(texto):
-    # asyncio.run permite chamar a função "async" do edge-tts de forma normal.
     asyncio.run(_gerar_voz(texto, ARQUIVO_RESPOSTA))
-    dados, taxa = sf.read(ARQUIVO_RESPOSTA)  # abre o mp3
+    dados, taxa = sf.read(ARQUIVO_RESPOSTA)
     sd.play(dados, taxa)
     sd.wait()
 
+
 def atender(client):
-    # Um ciclo completo: ouve, entende, responde, fala e guarda fatos.
-    audio = gravar()
-    salvar_wav(audio, ARQUIVO)
+    texto = "Acordei papai"
+    falar(texto)
+    falas = []    
+    while True :
+        # Um ciclo completo: ouve, entende, responde, fala e guarda fatos.
+        audio = gravar()
+        if audio.size == 0:
+            print("Silêncio detectado, encerrando conversa.")
+            break
+            
+        salvar_wav(audio, ARQUIVO)
 
-    print("Entendendo o que você disse...")
-    texto = transcrever(client, ARQUIVO)
-    print("Você disse:", texto)
+        rms = nivel_rms(audio)
+        print("Entendendo o que você disse...")
+        texto = transcrever(client, ARQUIVO)
+        print("Você disse:", texto)
 
-    if not texto.strip():
-        print("Não ouvi nada.")
-        return
+        texto_limpo = limpar_pontuacao(texto)
+        eh_alucinacao_em_silencio = (
+            rms < LIMIAR_SILENCIO and texto_limpo in ALUCINACOES_SILENCIO
+        )
 
-    print("Pensando...")
-    sessao = nova_sessao()
-    historico = ultimas_mensagens(10)  # carrega antes de salvar a pergunta nova
-    fatos = carregar_fatos()
-    resposta = conversar(client, texto, historico, fatos)
-    salvar_mensagem(sessao, DISPOSITIVO, "user", texto)
-    salvar_mensagem(sessao, DISPOSITIVO, "assistant", resposta)
-    print("Robô:", resposta)
+        
+        sessao = nova_sessao()
+        historico = ultimas_mensagens(10)  # carrega antes de salvar a pergunta nova
+        fatos = carregar_fatos()
+        resposta = conversar(client, texto, historico, fatos)
+        salvar_mensagem(sessao, DISPOSITIVO, "user", texto)
+        salvar_mensagem(sessao, DISPOSITIVO, "assistant", resposta)
+       
+        falar(resposta)
 
-    print("Falando...")
-    falar(resposta)
+        falas.append(texto)
 
-    # Depois de falar, para a resposta não atrasar: guarda o que vale lembrar.
-    conhecidos = [t for _, t in fatos]
-    for sobre, fato in extrair_fatos(client, texto, conhecidos):
-        salvar_fato(sobre, fato)
-        print("Guardei:", fato)
+    if falas:
+        fatos = carregar_fatos()
+        conhecidos = [t for _, t in fatos]
+        conversa_toda = "\n".join(falas)
+        for sobre, fato in extrair_fatos(client, conversa_toda, conhecidos):
+            salvar_fato(sobre, fato)
+            print("Guardei:", fato)    
 
 
 if __name__ == "__main__":
-    # Continua dando para testar o conversar.py sozinho, sem a chamada por voz.
     if not os.environ.get("GROQ_API_KEY"):
         sys.exit("Falta a variável de ambiente GROQ_API_KEY.")
     atender(Groq())

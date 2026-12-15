@@ -46,5 +46,4 @@ if __name__ == "__main__":
     while True:
         print("Dormindo... diga 'acorda jone'")
         esperar_chamado()
-        print("Acordei!")
         conversar.atender(client)
