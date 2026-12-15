@@ -17,7 +17,6 @@ def salvar_mensagem(sessao_id, dispositivo, papel, texto):
     )
     con.commit()
     cur.close()
-    con.close()
 
 
 def ultimas_mensagens(limite=10):
@@ -29,7 +28,6 @@ def ultimas_mensagens(limite=10):
     )
     linhas = cur.fetchall()
     cur.close()
-    con.close()
     linhas.reverse()  # volta para a ordem cronológica
     return [{"role": papel, "content": texto} for papel, texto in linhas]
 
@@ -41,7 +39,6 @@ def carregar_fatos():
     cur.execute("SELECT categoria, texto FROM fatos ORDER BY id")
     fatos = [(linha[0], linha[1]) for linha in cur.fetchall()]
     cur.close()
-    con.close()
     return fatos
 
 
@@ -57,4 +54,3 @@ def salvar_fato(categoria, texto):
         )
         con.commit()
     cur.close()
-    con.close()
